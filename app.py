@@ -1,3 +1,4 @@
+import math
 from html import escape
 
 import folium
@@ -87,6 +88,8 @@ def construire_carte_folium(points, trajets, depart):
         ligne = folium.PolyLine(trace, color=teinte, weight=5, opacity=0.85)
         ligne.add_to(carte)
         PolyLineTextPath(ligne, "      ►      ", repeat=True, offset=6, attributes={"fill": teinte, "font-size": "16"}).add_to(carte)
+        for lien in trajet.get("liaisons", []):
+            folium.PolyLine([[lat, lon] for lon, lat in lien], color=teinte, weight=2, opacity=0.8, dash_array="4 4").add_to(carte)
     for _, p in points.iterrows():
         detail = (
             f"<b>{escape(str(p['nom']))}</b> ({escape(str(p['quartier']))})<br>"
@@ -138,10 +141,47 @@ def tracer_route(points):
         reponse.raise_for_status()
         donnees = reponse.json()
         if donnees.get("code") == "Ok":
-            return donnees["routes"][0]["geometry"]["coordinates"]
+            accroches = [w["location"] for w in donnees.get("waypoints", [])]
+            if len(accroches) != len(points):
+                accroches = []
+            return donnees["routes"][0]["geometry"]["coordinates"], accroches
     except (requests.RequestException, KeyError, ValueError, IndexError):
         pass
-    return [list(p) for p in points]
+    return [list(p) for p in points], []
+
+
+def fleches(chemin, pas_m=500):
+    resultat = []
+    cumul = 0.0
+    seuil = pas_m / 2
+    for (lon1, lat1), (lon2, lat2) in zip(chemin, chemin[1:]):
+        dx = (lon2 - lon1) * math.cos(math.radians((lat1 + lat2) / 2)) * 111320
+        dy = (lat2 - lat1) * 110540
+        longueur = math.hypot(dx, dy)
+        if longueur == 0:
+            continue
+        cap = math.degrees(math.atan2(dx, dy))
+        while cumul + longueur >= seuil:
+            part = (seuil - cumul) / longueur
+            resultat.append({
+                "lon": lon1 + (lon2 - lon1) * part,
+                "lat": lat1 + (lat2 - lat1) * part,
+                "angle": 90 - cap,
+                "texte": ">",
+            })
+            seuil += pas_m
+        cumul += longueur
+    return resultat
+
+
+def liaisons(arrets, accroches, seuil_m=8):
+    resultat = []
+    for (lon, lat), (alon, alat) in zip(arrets, accroches):
+        dx = (alon - lon) * math.cos(math.radians(lat)) * 111320
+        dy = (alat - lat) * 110540
+        if math.hypot(dx, dy) > seuil_m:
+            resultat.append([[lon, lat], [alon, alat]])
+    return resultat
 
 
 with st.sidebar:
@@ -210,7 +250,7 @@ with onglet_plan:
 
         if colorer == "Ponctualité":
             st.caption("Cercles : vert = à l'heure, orange = moins de 15 minutes de retard, rouge = 15 minutes ou plus. Les lignes gardent la couleur du véhicule.")
-        st.caption("Point noir : dépôt. Les numéros indiquent l'ordre de passage ; un grand cercle à plusieurs numéros regroupe des passages au même endroit. Survole un arrêt pour voir le détail.")
+        st.caption("Point noir : dépôt. Les numéros indiquent l'ordre de passage ; un grand cercle à plusieurs numéros regroupe des passages au même endroit. Survole un arrêt pour voir le détail. Les chevrons indiquent le sens de la tournée ; un trait fin relie un arrêt à la route la plus proche.")
 
         affiche = table[table["id_vehicule"].isin(visibles)]
         if affiche.empty:
@@ -223,10 +263,15 @@ with onglet_plan:
                         continue
                     points_v = [DEPART] + groupe[["lon", "lat"]].values.tolist() + [DEPART]
                     if routes_reelles:
-                        chemin = tracer_route(tuple((round(x, 6), round(y, 6)) for x, y in points_v))
+                        chemin, accroches = tracer_route(tuple((round(x, 6), round(y, 6)) for x, y in points_v))
                     else:
-                        chemin = points_v
-                    trajets.append({"chemin": chemin, "couleur": couleur(id_v)})
+                        chemin, accroches = points_v, []
+                    arrets_v = groupe[["lon", "lat"]].values.tolist()
+                    trajets.append({
+                        "chemin": chemin,
+                        "couleur": couleur(id_v),
+                        "liaisons": liaisons(arrets_v, accroches[1:-1]) if accroches else [],
+                    })
 
             points = affiche.copy()
             debut_creneau = pd.to_datetime(points["creneau_debut"]).dt.strftime("%H:%M")
@@ -266,6 +311,15 @@ with onglet_plan:
                 st.download_button("Exporter la carte (page web)", carte_html.encode("utf-8"), "carte_tournees.html", "text/html")
             else:
                 couches = [pdk.Layer("PathLayer", trajets, get_path="chemin", get_color="couleur", width_min_pixels=4)]
+                liens = [{"chemin": lien, "couleur": t["couleur"] + [170]} for t in trajets for lien in t["liaisons"]]
+                chevrons = [f for t in trajets for f in fleches(t["chemin"])]
+                if liens:
+                    couches.append(pdk.Layer("PathLayer", liens, get_path="chemin", get_color="couleur", width_min_pixels=2))
+                if chevrons:
+                    couches.append(pdk.Layer(
+                        "TextLayer", chevrons, get_position=["lon", "lat"], get_text="texte", get_angle="angle", get_size=20,
+                        get_color=[20, 20, 20, 235], get_alignment_baseline="'center'", get_text_anchor="'middle'",
+                    ))
                 for jeu, rayon_min, rayon_max, taille in ((simples, 11, 18, 14), (multiples, 19, 26, 13)):
                     if jeu.empty:
                         continue
